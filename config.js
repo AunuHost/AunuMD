@@ -13,6 +13,10 @@ export default {
   // Kode pairing custom — WAJIB tepat 8 karakter, selain itu server memberi kode acak.
   pairingCode: 'AUNUHOST',
   sessionName: 'session',
+  // Store sesi format v3 (library 3.x). Bila folder ini kosong dan
+  // folder sessionName berisi sesi format lama, bot mengonversinya
+  // otomatis pada boot pertama — tanpa pairing ulang.
+  sessionV3Name: 'session-v3',
 
   // Perilaku
   prefix: '.',

@@ -31,7 +31,7 @@ function findUserByNum(num) {
 }
 
 export async function handleMessage(sock, raw, log, pinoLogger) {
-  if (!raw?.message) return;
+  if (!raw?.content) return;
   const m = smsg(sock, raw, pinoLogger);
   if (!m.chat || m.chat === 'status@broadcast') return;
 
@@ -83,7 +83,7 @@ export async function handleMessage(sock, raw, log, pinoLogger) {
       try { admin = participantAdmin(await sock.groupMetadata(m.chat), m.sender, m.senderAlt); } catch {}
       if (!admin) {
         try {
-          await sock.sendMessage(m.chat, { delete: raw.key });
+          await sock.sendMessage(m.chat, { delete: m.key });
           await sendRichText(sock, m.chat, `🚫 @${extractNum(m.sender)}, tautan grup lain dilarang di sini.`, { title: cfg.botName });
         } catch {}
         return;

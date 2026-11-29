@@ -1,94 +1,145 @@
-// AunuMD • serializer pesan: mengubah WAMessage mentah menjadi objek m yang nyaman untuk plugin.
-import { downloadMediaMessage, getContentType } from '@aunucore/baileys';
+// AunuMD • serializer pesan v3: mengubah StoredMessage (pesan terurai
+// ContentInput dari MessagesService) menjadi objek m yang nyaman untuk
+// plugin — kontrak yang sama seperti serializer 2.x dulu (m.text,
+// m.quoted, m.reply, m.react, m.senderAlt, normalisasi LID -> PN).
 import config from '../config.js';
 import { getSetting } from './database.js';
 import { sendRichText } from './rich.js';
 
-function unwrap(content) {
-  // Buka bungkus ephemeral / view-once agar tipe isi sebenarnya yang terbaca.
-  let type = getContentType(content);
-  let msg = content?.[type];
-  let guard = 0;
-  while (msg && typeof msg === 'object' && msg.message && guard++ < 4 &&
-    ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'documentWithCaptionMessage'].includes(type)) {
-    content = msg.message;
-    type = getContentType(content);
-    msg = content?.[type];
-  }
-  return { content, type, msg: msg || {} };
+// Nama tipe gaya 2.x untuk tiap kind ContentInput v3 — plugin memeriksa
+// m.type / m.quoted.type dengan pola seperti .includes('image').
+const TYPE_BY_KIND = {
+  text: 'conversation',
+  extendedText: 'extendedTextMessage',
+  image: 'imageMessage',
+  video: 'videoMessage',
+  audio: 'audioMessage',
+  sticker: 'stickerMessage',
+  document: 'documentMessage',
+  reaction: 'reactionMessage',
+  buttonReply: 'buttonsResponseMessage',
+  listReply: 'listResponseMessage',
+  interactive: 'interactiveMessage',
+  pollCreation: 'pollCreationMessage',
+  pollResult: 'pollResultMessage',
+  album: 'albumMessage',
+  contacts: 'contactsArrayMessage',
+  location: 'locationMessage',
+  product: 'productMessage',
+  event: 'eventMessage',
+  aiRichResponse: 'richResponseMessage',
+  forward: 'forwardMessage',
+  a2ui: 'a2uiMessage'
+};
+
+const MEDIA_TYPE_BY_KIND = {
+  image: 'image',
+  video: 'video',
+  audio: 'audio',
+  document: 'document',
+  sticker: 'sticker'
+};
+
+export function kindOf(content) {
+  if (!content || typeof content !== 'object') return '';
+  return Object.keys(content)[0] || '';
 }
 
-function textFrom(type, msg) {
-  // 'conversation' berisi string polos — tangani sebelum penjaga objek.
-  if (type === 'conversation') return typeof msg === 'string' ? msg : '';
-  if (!msg || typeof msg !== 'object') return '';
-  switch (type) {
-    case 'extendedTextMessage': return msg.text || '';
-    case 'imageMessage':
-    case 'videoMessage':
-    case 'documentMessage': return msg.caption || '';
-    case 'buttonsResponseMessage': return msg.selectedButtonId || '';
-    case 'listResponseMessage': return msg.singleSelectReply?.selectedRowId || '';
-    case 'templateButtonReplyMessage': return msg.selectedId || '';
-    default: return msg.text || msg.caption || '';
+export function payloadOf(content) {
+  const kind = kindOf(content);
+  return kind ? content[kind] : undefined;
+}
+
+function textFromContent(content) {
+  const kind = kindOf(content);
+  const payload = payloadOf(content);
+  if (kind === 'text') return typeof payload === 'string' ? payload : '';
+  if (!payload || typeof payload !== 'object') return '';
+  switch (kind) {
+    case 'extendedText': return payload.text || '';
+    case 'image':
+    case 'video':
+    case 'document': return payload.caption || '';
+    case 'buttonReply': return payload.selectedButtonId || '';
+    case 'listReply': return payload.selectedRowId || '';
+    case 'aiRichResponse': return payload.text || '';
+    case 'location': return payload.caption || '';
+    default: return payload.text || payload.caption || '';
   }
 }
 
 export function smsg(sock, raw, logger) {
+  void logger;
+  const content = raw?.content || {};
+  const kind = kindOf(content);
+  const payload = payloadOf(content) || {};
+  const chat = raw?.chatId || '';
+  const isGroup = chat.endsWith('@g.us');
+  const from = raw?.from || chat;
+
   const m = {
     raw,
-    key: raw.key || {},
-    id: raw.key?.id || '',
-    chat: raw.key?.remoteJid || '',
-    fromMe: !!raw.key?.fromMe,
-    pushName: raw.pushName || ''
+    key: {
+      remoteJid: chat,
+      fromMe: !!raw?.fromMe,
+      id: raw?.id || '',
+      ...(isGroup ? { participant: from } : {})
+    },
+    id: raw?.id || '',
+    chat,
+    fromMe: !!raw?.fromMe,
+    // v3 tidak memaparkan pushName pada StoredMessage — nama pengguna
+    // kini hanya terisi dari pesan yang membawa nama di jalur lain.
+    pushName: ''
   };
-  m.isGroup = m.chat.endsWith('@g.us');
-  m.sender = m.isGroup ? (raw.key.participant || raw.participant || m.chat) : m.chat;
-  m.senderAlt = (m.isGroup ? (raw.key.participantAlt || raw.participantAlt) : raw.key.remoteJidAlt) || null;
+  m.isGroup = isGroup;
+  m.sender = isGroup ? from : chat;
+  m.senderAlt = (typeof sock?.altFor === 'function' ? sock.altFor(m.sender) : undefined) || null;
 
-  // Normalisasi alamat LID -> PN untuk chat pribadi. Pesan rich yang dikirim ke
-  // alamat @lid memang di-echo server ke perangkat pengirim (seolah terkirim),
-  // tetapi TIDAK PERNAH tampil di klien penerima — terbukti live 26 Nov 2026:
-  // richtest v2 mengirim 3 varian rich ke @lid, ketiganya echo=true, nol yang
-  // muncul; payload identik ke alamat PN tampil dan ter-render penuh (probe
-  // deepscan P2). Teks & reaksi kebal terhadap ini; yang peka hanya rich.
-  // Jadi selama PN alternatif diketahui, seluruh balasan memakai alamat PN.
+  // Normalisasi alamat LID -> PN untuk chat pribadi (tetap berlaku dari
+  // era 2.x, terbukti live 26 Nov 2026): rich yang dikirim ke alamat @lid
+  // di-echo server tetapi tidak pernah tampil di klien penerima; payload
+  // identik ke alamat PN tampil penuh. Selama PN alternatif diketahui
+  // dari peta identitas v3, seluruh balasan memakai alamat PN.
   m.chatLid = null;
-  if (!m.isGroup && m.chat.endsWith('@lid') && m.senderAlt) {
-    m.chatLid = m.chat;
-    m.chat = m.senderAlt;
-    m.sender = m.senderAlt;
+  if (!m.isGroup && m.chat.endsWith('@lid')) {
+    const pn = typeof sock?.altFor === 'function' ? sock.altFor(m.chat) : undefined;
+    if (pn && pn.endsWith('@s.whatsapp.net')) {
+      m.chatLid = m.chat;
+      m.chat = pn;
+      m.sender = pn;
+      m.senderAlt = pn;
+      m.key.remoteJid = pn;
+    }
   }
 
-  const { content, type, msg } = unwrap(raw.message || {});
-  m.type = type || '';
-  m.msg = msg;
-  m.text = textFrom(m.type, msg);
-  m.mentionedJid = msg?.contextInfo?.mentionedJid || [];
+  m.type = TYPE_BY_KIND[kind] || kind || '';
+  m.msg = payload;
+  m.text = textFromContent(content);
+  m.mentionedJid = (payload && typeof payload === 'object' && Array.isArray(payload.mentions)) ? payload.mentions : [];
 
-  const ci = msg?.contextInfo;
-  if (ci?.quotedMessage) {
-    const q = unwrap(ci.quotedMessage);
+  const quotedRef = (payload && typeof payload === 'object') ? payload.quoted : undefined;
+  if (quotedRef && typeof quotedRef === 'object') {
+    const stub = quotedRef.stub;
+    const qKind = kindOf(stub);
+    const qPayload = payloadOf(stub) || {};
     m.quoted = {
       key: {
         remoteJid: m.chat,
         fromMe: false,
-        id: ci.stanzaId || '',
-        participant: ci.participant || undefined
+        id: quotedRef.id || '',
+        participant: quotedRef.sender || undefined
       },
-      sender: ci.participant || '',
-      type: q.type || '',
-      msg: q.msg,
-      text: textFrom(q.type, q.msg),
+      sender: quotedRef.sender || '',
+      type: TYPE_BY_KIND[qKind] || qKind || '',
+      msg: qPayload,
+      text: textFromContent(stub),
       download: async () => {
+        const mediaType = MEDIA_TYPE_BY_KIND[qKind];
+        if (!mediaType || !qPayload || typeof qPayload !== 'object') return null;
         try {
-          return await downloadMediaMessage(
-            { key: m.quoted.key, message: ci.quotedMessage },
-            'buffer',
-            {},
-            { logger, reuploadRequest: sock.updateMediaMessage }
-          );
+          const bytes = await sock.downloadMedia(qPayload, mediaType);
+          return Buffer.from(bytes);
         } catch { return null; }
       }
     };
@@ -98,7 +149,7 @@ export function smsg(sock, raw, logger) {
 
   // SEMUA balasan teks bot berangkat sebagai rich response (fallback teks polos di dalam sendRichText).
   m.reply = (text) => sendRichText(sock, m.chat, text, { quoted: raw, title: getSetting('botName', config.botName) });
-  m.react = (emoji) => sock.sendMessage(m.chat, { react: { text: emoji, key: raw.key } });
+  m.react = (emoji) => sock.sendMessage(m.chat, { react: { text: emoji, key: m.key } });
   return m;
 }
 

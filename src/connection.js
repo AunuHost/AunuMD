@@ -1,152 +1,155 @@
-// AunuMD • koneksi WhatsApp: satu socket aktif, handler terdaftar sekali per socket,
-// socket lama diakhiri sebelum reconnect (anti kebocoran listener).
-// Pairing TIDAK PERNAH boleh membunuh proses: semua handler didaftarkan dulu,
-// permintaan kode pairing dipicu oleh event qr (alur kanonis) di dalam try/catch —
-// penolakan server (mis. bad-request) hanya tercatat di log, bot tetap hidup.
+// AunuMD • koneksi WhatsApp v3: createClient + layanan domain di atas
+// store berkas persisten, dengan konversi sesi format lama secara
+// otomatis pada boot pertama (converter bawaan library — sesi yang
+// sehat berpindah TANPA pairing ulang).
+//
+// Pairing TIDAK PERNAH boleh membunuh proses: koneksi dijalankan lewat
+// client v3 (reconnect internal library), dan jalur pairing hanya
+// menjadi cadangan bila tidak ada sesi yang bisa dikonversi.
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import {
-  makeWASocket,
-  useMultiFileAuthState,
-  fetchLatestBaileysVersion,
-  makeCacheableSignalKeyStore,
-  DisconnectReason
+  createClient,
+  EngineSignalProvider,
+  TypedBus,
+  ServiceHost,
+  services,
+  convertLegacyAuthState,
+  applyMigration
 } from '@aunucore/baileys';
-import pino from 'pino';
-import readline from 'node:readline/promises';
 import config from '../config.js';
 import { handleMessage, handleParticipants, effectiveConfig } from './handler.js';
+import { FileCredsStore, FileSignalStore } from './v3/stores.js';
+import { V3Facade } from './v3/facade.js';
 
-const pinoLogger = pino({ level: 'silent' });
-let activeSock = null;
-let generation = 0;
+const {
+  MessagesService,
+  MemoryMessageStore,
+  GroupsService,
+  NewsletterService,
+  ContactsService,
+  PresenceService,
+  PrivacyService,
+  BusinessService,
+  ChatsService,
+  MediaService,
+  ClientEventBridge
+} = services;
 
-async function askNumber() {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  try {
-    const answer = await rl.question('Masukkan nomor bot (format 628xxxxxxxxxx): ');
-    return answer.replace(/\D/g, '');
-  } finally { rl.close(); }
-}
+const WA_URL = 'wss://web.whatsapp.com/ws/chat';
+let active = null;
 
 export async function startConnection(log) {
-  const myGen = ++generation;
-  if (activeSock) {
-    try { activeSock.ev.removeAllListeners(); } catch {}
-    try { activeSock.end?.(); } catch {}
-    try { activeSock.ws?.close(); } catch {}
-    activeSock = null;
+  if (active) {
+    try { active.facade.dispose(); } catch {}
+    try { await active.client.end(); } catch {}
+    active = null;
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState(config.sessionName);
-  let version;
-  try { ({ version } = await fetchLatestBaileysVersion()); } catch { version = undefined; }
-  log.info(version ? `Versi WA dari server: ${version.join('.')}` : 'Versi WA: fetch gagal — memakai versi bawaan library (cek koneksi ke raw.githubusercontent.com).');
-
-  const sock = makeWASocket({
-    ...(version ? { version } : {}),
-    auth: {
-      creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, pinoLogger)
-    },
-    logger: pinoLogger,
-    // Browser SENGAJA tidak di-set: pakai bawaan library (Browsers.macOS('Chrome')).
-    // Tuple kustom ['AunuMD','Chrome','1.0.0'] dicabut 25 Nov 2026 — menghilangkan
-    // satu variabel dari diagnosis penolakan companion_hello (bad-request).
-    printQRInTerminal: false,
-    markOnlineOnConnect: false,
-    syncFullHistory: false
+  const legacyDir = path.resolve(config.sessionName);
+  const v3Dir = path.resolve(config.sessionV3Name || 'session-v3');
+  const credsStore = new FileCredsStore(v3Dir);
+  const signalStore = new FileSignalStore(v3Dir);
+  const signalProvider = new EngineSignalProvider(signalStore);
+  const client = createClient({
+    url: WA_URL,
+    credsStore,
+    signalProvider,
+    pairingMode: 'code',
+    reconnect: { enabled: true }
   });
-  activeSock = sock;
 
-  // --- Debug jalur kirim (config.debug): bungkus sendMessage + dengarkan echo ---
-  // Murni logging defensif (try/catch) — tidak mengubah perilaku kirim sama sekali.
-  // Membedakan "resolve tapi di-drop server" (tak ada echo) vs "sampai" (ada echo),
-  // dan menunjukkan kunci isi hasil akhir proto yang dikembalikan library.
-  if (config.debug) {
-    const origSend = sock.sendMessage.bind(sock);
-    sock.sendMessage = async (jid, content, options) => {
-      const result = await origSend(jid, content, options);
-      try {
-        log.info(`[debug][send] jid=${jid} keys=[${Object.keys(content || {}).join(',')}] -> id=${result?.key?.id || '?'} status=${result?.status ?? '?'} hasil=[${Object.keys(result?.message || {}).join(',')}]`);
-      } catch {}
-      return result;
-    };
-    sock.ev.on('messages.upsert', ({ messages, type }) => {
-      try {
-        for (const mm of messages || []) {
-          if (mm?.key?.fromMe) {
-            log.info(`[debug][upsert] type=${type} id=${mm.key.id || '?'} keys=[${Object.keys(mm.message || {}).join(',')}]`);
-          }
+  // --- Konversi sesi lama (sekali saja, sebelum connect) ---
+  const existing = await credsStore.load();
+  if (!existing && existsSync(path.join(legacyDir, 'creds.json'))) {
+    try {
+      log.info('Sesi format lama ditemukan — menjalankan konversi ke format v3…');
+      const result = await convertLegacyAuthState(legacyDir);
+      for (const entry of result.report) {
+        if (entry.status !== 'moved') {
+          log.warn(`  konversi ${entry.component}: ${entry.status}${entry.detail ? ` — ${entry.detail}` : ''}`);
         }
-      } catch {}
-    });
-    log.info('[debug] Mode debug jalur kirim AKTIF.');
-  }
-
-  // --- Pairing: dipicu event qr, sekali per socket, kegagalan tidak fatal ---
-  let pairingRequested = false;
-  const tryPairing = async () => {
-    if (pairingRequested || state.creds.registered) return;
-    pairingRequested = true;
-    try {
-      const number = (config.botNumber || '').replace(/\D/g, '') || await askNumber();
-      const code = await sock.requestPairingCode(number, config.pairingCode);
-      log.success(`Kode pairing untuk ${number}: ${code}`);
-      log.info('Hubungkan lewat WhatsApp di HP bot: Setelan > Perangkat tertaut > Tautkan dengan nomor telepon.');
+      }
+      const summary = await applyMigration(result, {
+        credsStore,
+        signalStore,
+        identityMap: client.session.identity
+      });
+      signalStore.flushNow();
+      log.success(`Konversi sesi selesai: ${JSON.stringify(summary)}`);
     } catch (e) {
-      // SENGAJA tidak di-reset: pairingRequested tetap terkunci untuk socket ini.
-      // Mencoba ulang otomatis pada qr berikutnya = spam companion_hello —
-      // terbukti 25 Nov 2026: tiga percobaan dalam ±6 menit menaikkan penolakan
-      // server dari bad-request menjadi rate-overlimit. Satu proses = satu percobaan;
-      // mencoba lagi WAJIB lewat restart manual setelah jeda cooldown.
-      log.error(`Pairing gagal: ${e.message} — bot tetap hidup dan TIDAK mencoba ulang otomatis. Tunggu cooldown server (rate-overlimit bisa berjam-jam), lalu restart untuk satu percobaan baru.`);
+      log.error(`Konversi sesi GAGAL (${e.code || e.message}). Bot lanjut dengan store v3 kosong — pairing baru mungkin diperlukan. Folder sesi lama TIDAK dihapus.`);
     }
-  };
-
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
-    if (qr && !state.creds.registered) tryPairing();
-    if (connection === 'open') {
-      log.success(`Terhubung sebagai ${sock.user?.id || ''} — ${effectiveConfig().botName} siap.`);
-    } else if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      if (statusCode === DisconnectReason.loggedOut) {
-        log.error('Sesi ter-logout. Hapus folder "session" lalu jalankan ulang untuk pairing baru.');
-        return;
-      }
-      log.warn(`Koneksi terputus (kode ${statusCode ?? '?'}). Menyambung ulang…`);
-      if (myGen === generation) {
-        setTimeout(() => { startConnection(log).catch((e) => log.error(`Reconnect gagal: ${e.message}`)); }, 3000);
-      }
-    }
-  });
-
-  sock.ev.on('messages.upsert', ({ messages, type }) => {
-    if (type !== 'notify') return;
-    for (const raw of messages || []) {
-      handleMessage(sock, raw, log, pinoLogger).catch((e) => log.error(`handler: ${e.message}`));
-    }
-  });
-
-  sock.ev.on('group-participants.update', (event) => {
-    handleParticipants(sock, event, log).catch(() => {});
-  });
-
-  // Kegagalan dekripsi dicatat rapi (library menyembuhkan sesi di belakang layar).
-  sock.ev.on('messages.decrypt-failure', (info) => {
-    try {
-      log.warn(`Decrypt failure [${info?.errorClass || 'unknown'}] dari ${info?.remoteJid || info?.key?.remoteJid || '?'}`);
-    } catch {}
-  });
-
-  // Cadangan: bila event qr tak kunjung tiba dalam 25 detik, coba pairing sekali
-  // (requestPairingCode sendiri menunggu handshake selesai; tetap di dalam try/catch).
-  if (!state.creds.registered) {
-    setTimeout(() => { if (myGen === generation && !state.creds.registered) tryPairing(); }, 25000);
   }
 
-  return sock;
+  // --- Layanan domain ---
+  const serviceBus = new TypedBus();
+  const msgBus = new TypedBus();
+  const messageStore = new MemoryMessageStore();
+  const svc = {
+    messages: new MessagesService(client.session, msgBus, { store: messageStore }),
+    groups: new GroupsService(client.session, serviceBus),
+    newsletter: new NewsletterService(client.session, serviceBus),
+    contacts: new ContactsService(client.session, serviceBus),
+    presence: new PresenceService(client.session, serviceBus),
+    privacy: new PrivacyService(client.session, serviceBus),
+    business: new BusinessService(client.session, serviceBus),
+    chats: new ChatsService(client.session, serviceBus),
+    media: new MediaService(client.session, serviceBus)
+  };
+  const facade = new V3Facade({ client, services: svc, messageStore, config, log });
+
+  const host = new ServiceHost();
+  host.register(new ClientEventBridge(client.events, serviceBus));
+  for (const s of Object.values(svc)) host.register(s);
+  const faults = await host.startAll();
+  for (const f of faults) {
+    log.error(`Layanan ${f.service} gagal start (${f.phase}): ${f.error?.message || f.error}`);
+  }
+
+  // --- Peristiwa ---
+  client.events.on('connection', ({ state, reason }) => {
+    facade.connectionState = state;
+    if (state === 'open') {
+      log.success(`Terhubung sebagai ${facade.user?.id || ''} — ${effectiveConfig().botName} siap.`);
+    } else if (state === 'closed') {
+      log.warn(`Koneksi tertutup${reason ? `: ${reason}` : ''}.`);
+    } else {
+      log.info(`Koneksi: ${state}${reason ? ` (${reason})` : ''}`);
+    }
+  });
+  client.events.on('pairingState', ({ from, to }) => log.info(`Pairing: ${from} -> ${to}`));
+  client.events.on('pairingCode', ({ code }) => {
+    log.success(`Kode pairing: ${code}`);
+    log.info('Hubungkan lewat WhatsApp di HP bot: Setelan > Perangkat tertaut > Tautkan dengan nomor telepon.');
+  });
+  client.events.on('qr', () => {
+    log.info('Tantangan QR pairing diterbitkan server — bot ini memakai jalur kode; kode tampil di log begitu diterbitkan.');
+  });
+
+  msgBus.on('messages.upsert', ({ message }) => {
+    if (!message) return;
+    if (config.debug && message.fromMe) {
+      try { log.info(`[debug][upsert] id=${message.id} kind=${Object.keys(message.content || {})[0] || '?'}`); } catch {}
+    }
+    handleMessage(facade, message, log).catch((e) => log.error(`handler: ${e.message}`));
+  });
+  msgBus.on('messages.decrypt-failure', ({ chatId, id, code }) => {
+    log.warn(`Decrypt failure [${code || 'unknown'}] dari ${chatId || '?'} (pesan ${id || '?'})`);
+  });
+  serviceBus.on('group-participants.update', (event) => {
+    handleParticipants(facade, event, log).catch(() => {});
+  });
+
+  await client.connect();
+
+  const state = client.session.state();
+  if (state !== 'registered') {
+    log.warn(`Sesi belum terdaftar (state: ${state}). Bila konversi sesi lama tidak tersedia/gagal, bot menunggu tantangan pairing dari server. CATATAN v3: kode pairing diterbitkan server (event pairingCode), bukan diminta dengan nomor + kode kustom seperti 2.x.`);
+  }
+
+  active = { client, facade, host };
+  return facade;
 }
 
 export default { startConnection };
