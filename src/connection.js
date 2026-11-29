@@ -75,6 +75,36 @@ export async function repairConvertedSignedPreKey(signalProvider, signalStore, l
   }
 }
 
+// --- Pairing segar (jalur pemulihan resmi, panduan migrasi Bagian 5) ---
+// Dipakai hanya bila tidak ada sesi yang bisa dikonversi (store v3 kosong
+// dan tidak ada sesi lama): klien dengan store kosong + connect() masuk
+// keadaan 'awaiting-code', lalu kode diminta SEKALI lewat
+// client.requestPairingCode. Penjaga ganda: flag modul ini + guard
+// 'pending' bawaan PairingCodeManager — dua permintaan bersamaan akan
+// membuat kode pertama yatim (HB-628), jadi jangan pernah memanggilnya
+// dari dua tempat. Kegagalan TIDAK diulang otomatis: server menerapkan
+// rate-limit pairing dan library pun tidak me-retry lapisan ini.
+let pairingRequested = false;
+async function requestPairingCodeOnce(client, log) {
+  if (pairingRequested) return;
+  pairingRequested = true;
+  try {
+    const code = await client.requestPairingCode(config.botNumber, config.pairingCode || undefined);
+    log.success('==============================================');
+    log.success(`KODE PAIRING: ${code}`);
+    log.success('Masukkan di WhatsApp nomor bot: Setelan > Perangkat tertaut > Tautkan dengan nomor telepon.');
+    log.success('==============================================');
+  } catch (e) {
+    const pending = e?.name === 'PairingConflictError' || e?.details?.reason === 'pending' || /already pending/i.test(e?.message || '');
+    if (pending) {
+      log.info('Permintaan kode pairing sudah tertunda — pakai kode yang sudah diterbitkan server.');
+    } else {
+      pairingRequested = false; // kegagalan sebelum pending terbentuk: restart proses boleh mencoba lagi
+      log.error(`Minta kode pairing GAGAL (${e?.code || e?.message}). Tidak diulang otomatis (rate-limit server); perbaiki penyebabnya lalu restart proses.`);
+    }
+  }
+}
+
 export async function startConnection(log) {
   if (active) {
     try { active.facade.dispose(); } catch {}
@@ -186,7 +216,12 @@ export async function startConnection(log) {
 
   const state = client.session.state();
   if (state !== 'registered') {
-    log.warn(`Sesi belum terdaftar (state: ${state}). Bila konversi sesi lama tidak tersedia/gagal, bot menunggu tantangan pairing dari server. CATATAN v3: kode pairing diterbitkan server (event pairingCode), bukan diminta dengan nomor + kode kustom seperti 2.x.`);
+    if (config.botNumber) {
+      log.warn(`Sesi belum terdaftar (state: ${state}) — tidak ada sesi lama yang dikonversi; meminta kode pairing untuk ${config.botNumber}…`);
+      await requestPairingCodeOnce(client, log);
+    } else {
+      log.warn(`Sesi belum terdaftar (state: ${state}) dan config.botNumber kosong — pairing tidak dapat diminta. Isi botNumber di config untuk pairing segar, atau sediakan sesi lama untuk dikonversi.`);
+    }
   }
 
   active = { client, facade, host };
