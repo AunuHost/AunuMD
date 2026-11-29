@@ -39,6 +39,42 @@ const {
 const WA_URL = 'wss://web.whatsapp.com/ws/chat';
 let active = null;
 
+// --- Workaround HB-608 (LOW-MEDIUM, terverifikasi run heartbeat 1490) ---
+// Converter migrasi v3 (3.0.1) menyimpan signed pre-key hasil konversi
+// dalam bentuk 32-byte mentah, padahal provider menuntut public key
+// 33-byte ber-prefix 0x05. Akibatnya ownPreKeyBundle selalu melempar
+// `signal/corrupt-signed-pre-key` pada store hasil migrasi — klien mencapai
+// `registered`, tapi upload/rotasi signed pre-key gagal permanen di setiap
+// pass (hanya dilaporkan lewat event `prekeys.upload` failed, tidak throw).
+// Peer baru hanya bisa menghubungi bot selama server masih memegang bundle
+// lama pendahulu. Workaround terverifikasi: generate ulang signed pre-key
+// (provider menstempelnya dalam bentuk yang benar + menyimpannya) sebelum
+// upload pertama. Fix permanen (prefix 0x05 di applyMigration converter)
+// mengantre batch fix library berikutnya — BUKAN di batch yang sedang
+// berjalan; jangan menunggu itu. Pemeriksaan ini idempotent dan berjalan
+// di setiap boot, jadi store yang sudah terlanjur terkonversi oleh build
+// sebelum fix ini pun ikut sembuh.
+export async function repairConvertedSignedPreKey(signalProvider, signalStore, log) {
+  let current;
+  try {
+    current = await signalStore.loadSignedPreKey();
+  } catch {
+    return;
+  }
+  if (!current) return; // belum ada record: ensureIdentity akan bootstrap sendiri
+  const pub = current.keyPair?.publicKey;
+  const ok = pub instanceof Uint8Array && pub.byteLength === 33 && pub[0] === 0x05;
+  if (ok) return;
+  const keyId = Number.isInteger(current.keyId) ? current.keyId : 1;
+  try {
+    const fresh = await signalProvider.generateSignedPreKey(keyId);
+    if (typeof signalStore.flushNow === 'function') signalStore.flushNow();
+    log.success(`HB-608: signed pre-key hasil konversi digenerate ulang (keyId ${fresh.keyId}, public key ${fresh.keyPair.publicKey.byteLength} byte) — bundle siap di-upload.`);
+  } catch (e) {
+    log.error(`HB-608: generate ulang signed pre-key GAGAL (${e.code || e.message}) — upload bundle akan gagal sampai library diperbaiki; sesi tetap terdaftar.`);
+  }
+}
+
 export async function startConnection(log) {
   if (active) {
     try { active.facade.dispose(); } catch {}
@@ -140,6 +176,11 @@ export async function startConnection(log) {
   serviceBus.on('group-participants.update', (event) => {
     handleParticipants(facade, event, log).catch(() => {});
   });
+
+  // Perbaiki signed pre-key hasil konversi (HB-608) sebelum connect —
+  // upload bundle pertama terjadi setelah connect, dan record mentah
+  // 32-byte dari converter akan menggagalkannya secara permanen.
+  await repairConvertedSignedPreKey(signalProvider, signalStore, log);
 
   await client.connect();
 
