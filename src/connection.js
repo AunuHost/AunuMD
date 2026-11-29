@@ -6,7 +6,7 @@
 // Pairing TIDAK PERNAH boleh membunuh proses: koneksi dijalankan lewat
 // client v3 (reconnect internal library), dan jalur pairing hanya
 // menjadi cadangan bila tidak ada sesi yang bisa dikonversi.
-import { existsSync } from 'node:fs';
+import { existsSync, cpSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   createClient,
@@ -38,6 +38,36 @@ const {
 
 const WA_URL = 'wss://web.whatsapp.com/ws/chat';
 let active = null;
+
+// --- Salinan sesi lama ternormalisasi (cadangan konversi bad-creds) ---
+// Mengubah rekursif setiap {type:'Buffer', data:'<base64>'} menjadi
+// {type:'Buffer', data:[<byte>, ...]} di semua berkas .json pada salinan
+// folder sesi. Bentuk array byte adalah salah satu bentuk yang diterima
+// converter v3; bentuk string base64 (tulisan store 2.x) tidak.
+const normalizeBufferJson = (value) => {
+  if (Array.isArray(value)) return value.map(normalizeBufferJson);
+  if (value && typeof value === 'object') {
+    if (value.type === 'Buffer' && typeof value.data === 'string') {
+      return { type: 'Buffer', data: [...Buffer.from(value.data, 'base64')] };
+    }
+    for (const k of Object.keys(value)) value[k] = normalizeBufferJson(value[k]);
+    return value;
+  }
+  return value;
+};
+
+export const buildNormalizedLegacyCopy = (legacyDir, normDir) => {
+  rmSync(normDir, { recursive: true, force: true });
+  cpSync(legacyDir, normDir, { recursive: true });
+  for (const f of readdirSync(normDir)) {
+    if (!f.endsWith('.json')) continue;
+    const p = path.join(normDir, f);
+    try {
+      const obj = JSON.parse(readFileSync(p, 'utf8'));
+      writeFileSync(p, JSON.stringify(normalizeBufferJson(obj)));
+    } catch { /* berkas non-JSON murni: biarkan apa adanya */ }
+  }
+};
 
 // --- Workaround HB-608 (LOW-MEDIUM, terverifikasi run heartbeat 1490) ---
 // Converter migrasi v3 (3.0.1) menyimpan signed pre-key hasil konversi
@@ -130,7 +160,25 @@ export async function startConnection(log) {
   if (!existing && existsSync(path.join(legacyDir, 'creds.json'))) {
     try {
       log.info('Sesi format lama ditemukan — menjalankan konversi ke format v3…');
-      const result = await convertLegacyAuthState(legacyDir);
+      let result;
+      try {
+        result = await convertLegacyAuthState(legacyDir);
+      } catch (e) {
+        // Workaround celah converter 3.0.1 (terverifikasi live 29 Nov 2026
+        // di VPS hermes-wb): bytesFromJsonValue converter hanya menerima
+        // Buffer-JSON dengan `data` berupa array byte, sedangkan store
+        // berkas 2.x (enkoding BufferJSON upstream) menulis `data` sebagai
+        // STRING base64 — konversi sesi ASLI mana pun gagal bad-creds pada
+        // field pertama (signedIdentityKey). Obat sisi bot: buat salinan
+        // folder sesi dengan enkoding dinormalisasi ke array byte, lalu
+        // konversi dari salinan itu. Folder sesi asli TIDAK disentuh.
+        if (e?.code !== 'migration/bad-creds') throw e;
+        log.warn('Converter menolak enkoding sesi lama (bad-creds) — menyiapkan salinan ternormalisasi (Buffer-JSON base64 → array byte)…');
+        const normDir = `${legacyDir}-normalized`;
+        buildNormalizedLegacyCopy(legacyDir, normDir);
+        result = await convertLegacyAuthState(normDir);
+        log.info('Konversi dari salinan ternormalisasi diterima converter.');
+      }
       for (const entry of result.report) {
         if (entry.status !== 'moved') {
           log.warn(`  konversi ${entry.component}: ${entry.status}${entry.detail ? ` — ${entry.detail}` : ''}`);
